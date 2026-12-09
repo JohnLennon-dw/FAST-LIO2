@@ -1,6 +1,10 @@
 #ifndef COMMON_LIB_H
 #define COMMON_LIB_H
 
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+
 #include <so3_math.h>
 #include <Eigen/Eigen>
 #include <pcl/point_types.h>
@@ -58,9 +62,11 @@ struct MeasureGroup     // Lidar data and imu dates for the curent process
         this->lidar.reset(new PointCloudXYZI());
     };
     double lidar_beg_time;
-    double lidar_end_time;
+    double lidar_end_time = 0.0;
     PointCloudXYZI::Ptr lidar;
     deque<sensor_msgs::msg::Imu::ConstSharedPtr> imu;
+    // First raw sample strictly after frame end; retained in the input queue.
+    sensor_msgs::msg::Imu::ConstSharedPtr right_imu;
 };
 
 struct StatesGroup
@@ -223,6 +229,7 @@ float calc_dist(PointType p1, PointType p2){
 template<typename T>
 bool esti_plane(Matrix<T, 4, 1> &pca_result, const PointVector &point, const T &threshold)
 {
+    if (point.size() < NUM_MATCH_POINTS) return false;
     Matrix<T, NUM_MATCH_POINTS, 3> A;
     Matrix<T, NUM_MATCH_POINTS, 1> b;
     A.setZero();
@@ -239,6 +246,7 @@ bool esti_plane(Matrix<T, 4, 1> &pca_result, const PointVector &point, const T &
     Matrix<T, 3, 1> normvec = A.colPivHouseholderQr().solve(b);
 
     T n = normvec.norm();
+    if (!normvec.allFinite() || !(std::isfinite(n) && n > std::numeric_limits<T>::epsilon())) return false;
     pca_result(0) = normvec(0) / n;
     pca_result(1) = normvec(1) / n;
     pca_result(2) = normvec(2) / n;
@@ -261,10 +269,12 @@ double get_time_sec(const builtin_interfaces::msg::Time &time)
 
 rclcpp::Time get_ros_time(double timestamp)
 {
-    int32_t sec = std::floor(timestamp);
-    auto nanosec_d = (timestamp - std::floor(timestamp)) * 1e9;
-    uint32_t nanosec = nanosec_d;
-    return rclcpp::Time(sec, nanosec);
+    if (!std::isfinite(timestamp) || timestamp < 0.0 || timestamp >= double(std::numeric_limits<int32_t>::max()) + 1.0)
+        throw std::invalid_argument("Invalid ROS timestamp in seconds");
+    const int64_t ns = std::llround(timestamp * 1e9);
+    if (ns / 1000000000LL > std::numeric_limits<int32_t>::max())
+        throw std::invalid_argument("ROS timestamp overflow");
+    return rclcpp::Time(ns, RCL_ROS_TIME);
 }
 
 #endif
