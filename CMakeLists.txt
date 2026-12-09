@@ -5,47 +5,33 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-ADD_COMPILE_OPTIONS(-std=c++14)
-ADD_COMPILE_OPTIONS(-std=c++14)
-set(CMAKE_CXX_FLAGS "-std=c++14 -O3")
-
-add_definitions(-DROOT_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/\")
-
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fexceptions")
-set(CMAKE_CXX_STANDARD 14)
+set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++14 -pthread -std=c++0x -std=c++14 -fexceptions")
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+add_definitions(-DROOT_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/\")
 
-message("Current CPU archtecture: ${CMAKE_SYSTEM_PROCESSOR}")
-
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "(x86)|(X86)|(amd64)|(AMD64)")
-  include(ProcessorCount)
-  ProcessorCount(N)
-  message("Processer number:  ${N}")
-
-  if(N GREATER 4)
-    add_definitions(-DMP_EN)
-    add_definitions(-DMP_PROC_NUM=3)
-    message("core for MP: 3")
-  elseif(N GREATER 3)
-    add_definitions(-DMP_EN)
-    add_definitions(-DMP_PROC_NUM=2)
-    message("core for MP: 2")
-  else()
-    add_definitions(-DMP_PROC_NUM=1)
-  endif()
-else()
-  add_definitions(-DMP_PROC_NUM=1)
+# omp_get_wtime is used even with serial matching.
+find_package(OpenMP REQUIRED)
+find_package(Threads REQUIRED)
+set(FAST_LIO_MATCH_THREADS "0" CACHE STRING "Matching workers: 0=upstream architecture default; positive=explicit")
+if(NOT FAST_LIO_MATCH_THREADS MATCHES "^[0-9]+$")
+  message(FATAL_ERROR "FAST_LIO_MATCH_THREADS must be a nonnegative integer")
 endif()
-
-find_package(OpenMP QUIET)
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS}")
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS}   ${OpenMP_C_FLAGS}")
-
-find_package(PythonLibs REQUIRED)
-find_path(MATPLOTLIB_CPP_INCLUDE_DIRS "matplotlibcpp.h")
+set(MATCH_THREADS ${FAST_LIO_MATCH_THREADS})
+if(MATCH_THREADS EQUAL 0)
+  set(MATCH_THREADS 1)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "(x86)|(X86)|(amd64)|(AMD64)")
+    include(ProcessorCount)
+    ProcessorCount(N)
+    if(N GREATER 4)
+      set(MATCH_THREADS 3)
+    elseif(N GREATER 3)
+      set(MATCH_THREADS 2)
+    endif()
+  endif()
+endif()
+message(STATUS "FAST-LIO matching workers: ${MATCH_THREADS}")
 
 # ROS dependencies
 find_package(ament_cmake REQUIRED)
@@ -57,6 +43,7 @@ find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(visualization_msgs REQUIRED)
+find_package(tf2_ros REQUIRED)
 find_package(pcl_ros REQUIRED)
 find_package(pcl_conversions REQUIRED)
 find_package(livox_ros_driver2 REQUIRED)
@@ -71,6 +58,7 @@ set(dependencies
   std_msgs
   std_srvs
   visualization_msgs
+  tf2_ros
   pcl_ros
   pcl_conversions
   livox_ros_driver2
@@ -98,8 +86,11 @@ target_include_directories(fastlio_mapping PUBLIC
   $<INSTALL_INTERFACE:include>
   ${PCL_INCLUDE_DIRS}
 )
-target_link_libraries(fastlio_mapping ${PCL_LIBRARIES} ${PYTHON_LIBRARIES} Eigen3::Eigen)
-target_include_directories(fastlio_mapping PRIVATE ${PYTHON_INCLUDE_DIRS})
+target_link_libraries(fastlio_mapping ${PCL_LIBRARIES} Eigen3::Eigen OpenMP::OpenMP_CXX Threads::Threads)
+target_compile_definitions(fastlio_mapping PRIVATE MP_PROC_NUM=${MATCH_THREADS})
+if(MATCH_THREADS GREATER 1)
+  target_compile_definitions(fastlio_mapping PRIVATE MP_EN)
+endif()
 
 list(APPEND EOL_LIST "foxy" "galactic" "eloquent" "dashing" "crystal")
 
