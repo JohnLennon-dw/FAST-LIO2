@@ -33,6 +33,11 @@
 // ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 // POSSIBILITY OF SUCH DAMAGE.
 #include <omp.h>
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <cstdint>
 #include <mutex>
 #include <math.h>
 #include <thread>
@@ -76,7 +81,7 @@ int    kdtree_size_st = 0, kdtree_size_end = 0, add_point_size = 0, kdtree_delet
 bool   runtime_pos_log = false, pcd_save_en = false, time_sync_en = false, extrinsic_est_en = true, path_en = true;
 /**************************/
 
-float res_last[100000] = {0.0};
+std::vector<float> res_last;
 float DET_RANGE = 300.0f;
 const float MOV_THRESHOLD = 1.5f;
 double time_diff_lidar_to_imu = 0.0;
@@ -94,7 +99,8 @@ double filter_size_corner_min = 0, filter_size_surf_min = 0, filter_size_map_min
 double cube_len = 0, HALF_FOV_COS = 0, FOV_DEG = 0, total_distance = 0, lidar_end_time = 0, first_lidar_time = 0.0;
 int    effct_feat_num = 0, time_log_counter = 0, scan_count = 0, publish_count = 0;
 int    iterCount = 0, feats_down_size = 0, NUM_MAX_ITERATIONS = 0, laserCloudValidNum = 0, pcd_save_interval = -1, pcd_index = 0;
-bool   point_selected_surf[100000] = {0};
+// Do not use vector<bool>: OpenMP workers write distinct elements.
+std::vector<uint8_t> point_selected_surf;
 bool   lidar_pushed, flg_first_scan = true, flg_exit = false, flg_EKF_inited;
 bool   scan_pub_en = false, dense_pub_en = false, scan_body_pub_en = false;
 bool    is_first_lidar = true;
@@ -301,7 +307,7 @@ void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::UniquePtr msg)
     lidar_buffer.push_back(ptr);
     time_buffer.push_back(cur_time);
     last_timestamp_lidar = cur_time;
-    s_plot11[scan_count] = omp_get_wtime() - preprocess_start_time;
+    if (runtime_pos_log && scan_count < MAXN) s_plot11[scan_count] = omp_get_wtime() - preprocess_start_time;
     mtx_buffer.unlock();
     sig_buffer.notify_all();
 }
@@ -342,7 +348,7 @@ void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::UniquePtr msg)
     lidar_buffer.push_back(ptr);
     time_buffer.push_back(last_timestamp_lidar);
     
-    s_plot11[scan_count] = omp_get_wtime() - preprocess_start_time;
+    if (runtime_pos_log && scan_count < MAXN) s_plot11[scan_count] = omp_get_wtime() - preprocess_start_time;
     mtx_buffer.unlock();
     sig_buffer.notify_all();
 }
@@ -631,18 +637,29 @@ void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPt
     odomAftMapped.child_frame_id = "body";
     odomAftMapped.header.stamp = get_ros_time(lidar_end_time);
     set_posestamp(odomAftMapped.pose);
+    // IKFoM state order: world position, right-local rotation. ROS pose
+    // covariance uses position and small fixed-axis rotations in parent frame.
+    const auto P = kf.get_P();
+    Eigen::Matrix<double,6,6> J = Eigen::Matrix<double,6,6>::Identity();
+    J.block<3,3>(3,3) = state_point.rot.toRotationMatrix();
+    const Eigen::Matrix<double,6,6> C = J * P.block<6,6>(0,0) * J.transpose();
+    for (int i=0;i<6;++i) for(int j=0;j<6;++j)
+        odomAftMapped.pose.covariance[i*6+j] = C(i,j);
+    // Twist is expressed in child frame. Angular velocity is not estimated here.
+    const V3D v_body = state_point.rot.conjugate() * state_point.vel;
+    odomAftMapped.twist.twist.linear.x = v_body.x();
+    odomAftMapped.twist.twist.linear.y = v_body.y();
+    odomAftMapped.twist.twist.linear.z = v_body.z();
+    Eigen::Matrix<double,3,23> Jv = Eigen::Matrix<double,3,23>::Zero();
+    Jv.block<3,3>(0,3) << SKEW_SYM_MATRX(v_body);
+    Jv.block<3,3>(0,12) = state_point.rot.toRotationMatrix().transpose();
+    const Eigen::Matrix3d Cv = Jv * P * Jv.transpose();
+    for (int i=0;i<3;++i) for(int j=0;j<3;++j)
+        odomAftMapped.twist.covariance[i*6+j] = Cv(i,j);
+    // ROS Odometry has no unknown-twist sentinel. Large variance marks
+    // the unpublished angular components as unusable, not exact zero rates.
+    for(int i=3;i<6;++i) odomAftMapped.twist.covariance[i*6+i] = 1e6;
     pubOdomAftMapped->publish(odomAftMapped);
-    auto P = kf.get_P();
-    for (int i = 0; i < 6; i ++)
-    {
-        int k = i < 3 ? i + 3 : i - 3;
-        odomAftMapped.pose.covariance[i*6 + 0] = P(k, 3);
-        odomAftMapped.pose.covariance[i*6 + 1] = P(k, 4);
-        odomAftMapped.pose.covariance[i*6 + 2] = P(k, 5);
-        odomAftMapped.pose.covariance[i*6 + 3] = P(k, 0);
-        odomAftMapped.pose.covariance[i*6 + 4] = P(k, 1);
-        odomAftMapped.pose.covariance[i*6 + 5] = P(k, 2);
-    }
 
     geometry_msgs::msg::TransformStamped trans;
     trans.header.frame_id = "camera_init";
@@ -677,8 +694,8 @@ void publish_path(rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pubPath)
 void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_data)
 {
     double match_start = omp_get_wtime();
-    laserCloudOri->clear(); 
-    corr_normvect->clear(); 
+    laserCloudOri->resize(feats_down_size);
+    corr_normvect->resize(feats_down_size); 
     total_residual = 0.0; 
 
     /** closest surface search and residual computation **/
@@ -744,6 +761,8 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
         }
     }
 
+    laserCloudOri->resize(effct_feat_num);
+    corr_normvect->resize(effct_feat_num);
     if (effct_feat_num < 1)
     {
         ekfom_data.valid = false;
@@ -885,15 +904,25 @@ public:
 
         _featsArray.reset(new PointCloudXYZI());
 
-        memset(point_selected_surf, true, sizeof(point_selected_surf));
-        memset(res_last, -1000.0f, sizeof(res_last));
         downSizeFilterSurf.setLeafSize(filter_size_surf_min, filter_size_surf_min, filter_size_surf_min);
         downSizeFilterMap.setLeafSize(filter_size_map_min, filter_size_map_min, filter_size_map_min);
-        memset(point_selected_surf, true, sizeof(point_selected_surf));
-        memset(res_last, -1000.0f, sizeof(res_last));
 
+        if (extrinT.size()!=3 || extrinR.size()!=9 || p_pre->point_filter_num<=0 ||
+            p_pre->N_SCANS<1 || p_pre->N_SCANS>128 || p_pre->SCAN_RATE<=0 ||
+            !(std::isfinite(p_pre->blind) && p_pre->blind>=0) ||
+            !(std::isfinite(filter_size_surf_min) && filter_size_surf_min>0 &&
+              std::isfinite(filter_size_map_min) && filter_size_map_min>0 &&
+              std::isfinite(cube_len) && cube_len>0 && std::isfinite(DET_RANGE) && DET_RANGE>0) ||
+            !(std::isfinite(gyr_cov) && gyr_cov>0 && std::isfinite(acc_cov) && acc_cov>0 &&
+              std::isfinite(b_gyr_cov) && b_gyr_cov>=0 && std::isfinite(b_acc_cov) && b_acc_cov>=0) ||
+            NUM_MAX_ITERATIONS<1 || !std::isfinite(time_diff_lidar_to_imu))
+            throw std::invalid_argument("Invalid FAST-LIO configuration");
         Lidar_T_wrt_IMU<<VEC_FROM_ARRAY(extrinT);
         Lidar_R_wrt_IMU<<MAT_FROM_ARRAY(extrinR);
+        if (!Lidar_T_wrt_IMU.allFinite() || !Lidar_R_wrt_IMU.allFinite() ||
+            (Lidar_R_wrt_IMU.transpose()*Lidar_R_wrt_IMU-M3D::Identity()).norm()>1e-5 ||
+            std::abs(Lidar_R_wrt_IMU.determinant()-1)>1e-5)
+            throw std::invalid_argument("Invalid LiDAR-IMU rigid transform");
         p_imu->set_extrinsic(Lidar_T_wrt_IMU, Lidar_R_wrt_IMU);
         p_imu->set_gyr_cov(V3D(gyr_cov, gyr_cov, gyr_cov));
         p_imu->set_acc_cov(V3D(acc_cov, acc_cov, acc_cov));
@@ -951,7 +980,7 @@ public:
     {
         fout_out.close();
         fout_pre.close();
-        fclose(fp);
+        if (fp) fclose(fp);
     }
 
 private:
@@ -980,7 +1009,7 @@ private:
             state_point = kf.get_x();
             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
 
-            if (feats_undistort->empty() || (feats_undistort == NULL))
+            if (!feats_undistort || feats_undistort->empty())
             {
                 RCLCPP_WARN(this->get_logger(), "No point, skip this scan!\n");
                 return;
@@ -1024,11 +1053,13 @@ private:
                 return;
             }
             
+            point_selected_surf.assign(feats_down_size, 1);
+            res_last.assign(feats_down_size, -1000.0f);
             normvec->resize(feats_down_size);
             feats_down_world->resize(feats_down_size);
 
             V3D ext_euler = SO3ToEuler(state_point.offset_R_L_I);
-            fout_pre<<setw(20)<<Measures.lidar_beg_time - first_lidar_time<<" "<<euler_cur.transpose()<<" "<< state_point.pos.transpose()<<" "<<ext_euler.transpose() << " "<<state_point.offset_T_L_I.transpose()<< " " << state_point.vel.transpose() \
+            if (runtime_pos_log && fout_pre) fout_pre<<setw(20)<<Measures.lidar_beg_time - first_lidar_time<<" "<<euler_cur.transpose()<<" "<< state_point.pos.transpose()<<" "<<ext_euler.transpose() << " "<<state_point.offset_T_L_I.transpose()<< " " << state_point.vel.transpose() \
             <<" "<<state_point.bg.transpose()<<" "<<state_point.ba.transpose()<<" "<<state_point.grav<< endl;
 
             if(0) // If you need to see map point, change to "if(1)"
@@ -1076,7 +1107,7 @@ private:
             // if (map_pub_en) publish_map(pubLaserCloudMap_);
 
             /*** Debug variables ***/
-            if (runtime_pos_log)
+            if (runtime_pos_log && time_log_counter < MAXN)
             {
                 frame_num ++;
                 kdtree_size_end = ikdtree.size();
@@ -1102,7 +1133,7 @@ private:
                 ext_euler = SO3ToEuler(state_point.offset_R_L_I);
                 fout_out << setw(20) << Measures.lidar_beg_time - first_lidar_time << " " << euler_cur.transpose() << " " << state_point.pos.transpose()<< " " << ext_euler.transpose() << " "<<state_point.offset_T_L_I.transpose()<<" "<< state_point.vel.transpose() \
                 <<" "<<state_point.bg.transpose()<<" "<<state_point.ba.transpose()<<" "<<state_point.grav<<" "<<feats_undistort->points.size()<<endl;
-                dump_lio_state_to_log(fp);
+                if (fp) dump_lio_state_to_log(fp);
             }
         }
     }
@@ -1150,7 +1181,7 @@ private:
     bool flg_EKF_converged, EKF_stop_flg = 0;
     double epsi[23] = {0.001};
 
-    FILE *fp;
+    FILE *fp = nullptr;
     ofstream fout_pre, fout_out, fout_dbg;
 };
 
@@ -1182,6 +1213,7 @@ int main(int argc, char** argv)
         FILE *fp2;
         string log_dir = root_dir + "/Log/fast_lio_time_log.csv";
         fp2 = fopen(log_dir.c_str(),"w");
+        if (!fp2) { std::cerr << "Unable to open timing log\n"; return 1; }
         fprintf(fp2,"time_stamp, total time, scan point size, incremental time, search time, delete size, delete time, tree size st, tree size end, add point size, preprocess time\n");
         for (int i = 0;i<time_log_counter; i++){
             fprintf(fp2,"%0.8f,%0.8f,%d,%0.8f,%0.8f,%d,%0.8f,%d,%d,%d,%0.8f\n",T1[i],s_plot[i],int(s_plot2[i]),s_plot3[i],s_plot4[i],int(s_plot5[i]),s_plot6[i],int(s_plot7[i]),int(s_plot8[i]), int(s_plot10[i]), s_plot11[i]);
