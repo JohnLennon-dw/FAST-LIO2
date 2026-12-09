@@ -251,8 +251,8 @@ bool ImuProcess::UndistortPcl(const MeasureGroup &meas,
   if (pcl_out.empty()) return false;
   std::sort(pcl_out.points.begin(), pcl_out.points.end(), time_list);
 
-  const state_ikfom prior = kf_state.get_x();
-  const auto prior_cov = kf_state.get_P();
+  state_ikfom prior = kf_state.get_x();
+  auto prior_cov = kf_state.get_P();
   auto fail = [&]() {
     kf_state.change_x(prior); kf_state.change_P(prior_cov);
     pcl_out.clear(); return false;
