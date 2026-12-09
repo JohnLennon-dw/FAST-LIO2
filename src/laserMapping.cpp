@@ -687,8 +687,11 @@ void publish_path(rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pubPath)
     jjj++;
     if (jjj % 10 == 0) 
     {
+        path.header.stamp = msg_body_pose.header.stamp;
         path.poses.push_back(msg_body_pose);
-        pubPath->publish(path);
+        // Bounded visualization history; use /Odometry for complete trajectories.
+        if (path.poses.size()>10000) path.poses.erase(path.poses.begin(),path.poses.begin()+1000);
+        if (pubPath->get_subscription_count()+pubPath->get_intra_process_subscription_count()>0) pubPath->publish(path);
     }
 }
 
@@ -1026,7 +1029,13 @@ private:
             svd_time   = 0;
             t0 = omp_get_wtime();
 
-            p_imu->Process(Measures, kf, feats_undistort);
+            const auto imu_result = p_imu->Process(Measures, kf, feats_undistort, max_imu_gap);
+            if (imu_result == ImuProcess::Result::Initializing) return;
+            if (imu_result != ImuProcess::Result::Ready)
+            {
+                latch_input_fault("IMU propagation or deskew failed");
+                return;
+            }
             state_point = kf.get_x();
             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
 
@@ -1122,9 +1131,9 @@ private:
             
             /******* Publish points *******/
             if (path_en)                         publish_path(pubPath_);
-            if (scan_pub_en)      publish_frame_world(pubLaserCloudFull_);
-            if (scan_pub_en && scan_body_pub_en) publish_frame_body(pubLaserCloudFull_body_);
-            if (effect_pub_en) publish_effect_world(pubLaserCloudEffect_);
+            if (scan_pub_en && pubLaserCloudFull_->get_subscription_count()+pubLaserCloudFull_->get_intra_process_subscription_count()>0) publish_frame_world(pubLaserCloudFull_);
+            if (scan_pub_en && scan_body_pub_en && pubLaserCloudFull_body_->get_subscription_count()+pubLaserCloudFull_body_->get_intra_process_subscription_count()>0) publish_frame_body(pubLaserCloudFull_body_);
+            if (effect_pub_en && pubLaserCloudEffect_->get_subscription_count()+pubLaserCloudEffect_->get_intra_process_subscription_count()>0) publish_effect_world(pubLaserCloudEffect_);
             // if (map_pub_en) publish_map(pubLaserCloudMap_);
 
             /*** Debug variables ***/
