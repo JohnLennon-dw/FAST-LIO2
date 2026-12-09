@@ -63,6 +63,7 @@ struct MeasureGroup     // Lidar data and imu dates for the curent process
     };
     double lidar_beg_time;
     double lidar_end_time = 0.0;
+    double preprocess_seconds = 0.0;
     PointCloudXYZI::Ptr lidar;
     deque<sensor_msgs::msg::Imu::ConstSharedPtr> imu;
     // First raw sample strictly after frame end; retained in the input queue.
