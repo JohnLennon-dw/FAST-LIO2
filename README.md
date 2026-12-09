@@ -1,3 +1,9 @@
+## Optimized branch (review edition)
+
+This branch preserves the imported ROS2 reference at `a4743b0` in the separate `ROS2` branch. See [optimization review, validation limits and Ubuntu build instructions](docs/OPTIMIZATION_REVIEW.md) before use. The recommended MID-360 profile is `mid360_optimized.yaml`; the original tuning is retained. Full ROS 2 build and data replay are still required. Do not treat independent numerical tests as deployment validation.
+
+---
+
 > ROS2 Fork repo maintainer: [Ericsiii](https://github.com/Ericsii)
 
 ## Related Works and Extended Application
