@@ -339,6 +339,7 @@ void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::UniquePtr msg)
     std::lock_guard<std::mutex> guard(mtx_buffer);
     if (input_fault || !msg) return;
     const double begin = get_time_sec(msg->header.stamp);
+    if (!valid_stamp(begin)) { latch_input_fault("invalid LiDAR header timestamp"); return; }
     const double started = omp_get_wtime();
     PointCloudXYZI::Ptr cloud(new PointCloudXYZI());
     p_pre->process(msg, cloud);
@@ -350,6 +351,7 @@ void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::UniquePtr msg)
     std::lock_guard<std::mutex> guard(mtx_buffer);
     if (input_fault || !msg) return;
     const double begin = get_time_sec(msg->header.stamp);
+    if (!valid_stamp(begin)) { latch_input_fault("invalid LiDAR header timestamp"); return; }
     const double started = omp_get_wtime();
     if (msg->point_num != msg->points.size())
         { latch_input_fault("CustomMsg point_num does not match payload"); return; }
