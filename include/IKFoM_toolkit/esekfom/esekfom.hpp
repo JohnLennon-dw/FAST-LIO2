@@ -38,6 +38,8 @@
 
 #include <vector>
 #include <cstdlib>
+#include <cmath>
+#include <Eigen/Cholesky>
 
 #include <boost/bind.hpp>
 #include <Eigen/Core>
@@ -1616,318 +1618,119 @@ public:
 	}
 	
 	//iterated error state EKF update modified for one specific system.
-	void update_iterated_dyn_share_modified(double R, double &solve_time) {
-		
+	// FAST-LIO's observation model has 12 potentially nonzero leading columns.
+	// Preserve the iterated update and tangent-space transport, but solve the
+	// whitened SPD system instead of forming explicit inverses. Reject the
+	// complete measurement transaction if an iteration cannot be evaluated.
+	bool update_iterated_dyn_share_modified(double R, double &solve_time) {
+		static_assert(n >= 12, "FAST-LIO observation layout requires at least 12 states");
+		const state x_propagated = x_;
+		const cov P_propagated = P_;
+		auto reject = [&]() {
+			x_ = x_propagated;
+			P_ = P_propagated;
+			return false;
+		};
+		if (!(std::isfinite(R) && R > 0) || maximum_iter < 1 ||
+		    !P_propagated.allFinite()) return reject();
+
 		dyn_share_datastruct<scalar_type> dyn_share;
 		dyn_share.valid = true;
 		dyn_share.converge = true;
 		int t = 0;
-		state x_propagated = x_;
-		cov P_propagated = P_;
-		int dof_Measurement; 
-		
-		Matrix<scalar_type, n, 1> K_h;
-		Matrix<scalar_type, n, n> K_x; 
-		
-		vectorized_state dx_new = vectorized_state::Zero();
-		for(int i=-1; i<maximum_iter; i++)
-		{
-			dyn_share.valid = true;	
+		for (int i=-1; i<maximum_iter; ++i) {
+			dyn_share.valid = true;
 			h_dyn_share(x_, dyn_share);
+			if (!dyn_share.valid || dyn_share.h_x.cols()!=12 ||
+			    dyn_share.h_x.rows()==0 || dyn_share.h_x.rows()!=dyn_share.h.rows() ||
+			    !dyn_share.h_x.allFinite() || !dyn_share.h.allFinite()) return reject();
+			const double solve_start = omp_get_wtime();
 
-			if(! dyn_share.valid)
-			{
-				continue; 
-			}
-
-			//Matrix<scalar_type, Eigen::Dynamic, 1> h = h_dyn_share(x_, dyn_share);
-			#ifdef USE_sparse
-				spMt h_x_ = dyn_share.h_x.sparseView();
-			#else
-				Eigen::Matrix<scalar_type, Eigen::Dynamic, 12> h_x_ = dyn_share.h_x;
-			#endif
-			double solve_start = omp_get_wtime();
-			dof_Measurement = h_x_.rows();
 			vectorized_state dx;
 			x_.boxminus(dx, x_propagated);
-			dx_new = dx;
-			
-			
-			
-			P_ = P_propagated;
-			
-			Matrix<scalar_type, 3, 3> res_temp_SO3;
-			MTK::vect<3, scalar_type> seg_SO3;
-			for (std::vector<std::pair<int, int> >::iterator it = x_.SO3_state.begin(); it != x_.SO3_state.end(); it++) {
-				int idx = (*it).first;
-				int dim = (*it).second;
-				for(int i = 0; i < 3; i++){
-					seg_SO3(i) = dx(idx+i);
-				}
-
-				res_temp_SO3 = MTK::A_matrix(seg_SO3).transpose();
-				dx_new.template block<3, 1>(idx, 0) = res_temp_SO3 * dx_new.template block<3, 1>(idx, 0);
-				for(int i = 0; i < n; i++){
-					P_. template block<3, 1>(idx, i) = res_temp_SO3 * (P_. template block<3, 1>(idx, i));	
-				}
-				for(int i = 0; i < n; i++){
-					P_. template block<1, 3>(i, idx) =(P_. template block<1, 3>(i, idx)) *  res_temp_SO3.transpose();	
-				}
+			if (!dx.allFinite()) return reject();
+			cov J = cov::Identity();
+			for (const auto &entry : x_.SO3_state) {
+				const int idx = entry.first;
+				MTK::vect<3,scalar_type> seg = dx.template segment<3>(idx);
+				J.template block<3,3>(idx,idx) = MTK::A_matrix(seg).transpose();
 			}
-
-			Matrix<scalar_type, 2, 2> res_temp_S2;
-			MTK::vect<2, scalar_type> seg_S2;
-			for (std::vector<std::pair<int, int> >::iterator it = x_.S2_state.begin(); it != x_.S2_state.end(); it++) {
-				int idx = (*it).first;
-				int dim = (*it).second;
-				for(int i = 0; i < 2; i++){
-					seg_S2(i) = dx(idx + i);
-				}
-
-				Eigen::Matrix<scalar_type, 2, 3> Nx;
-				Eigen::Matrix<scalar_type, 3, 2> Mx;
-				x_.S2_Nx_yy(Nx, idx);
-				x_propagated.S2_Mx(Mx, seg_S2, idx);
-				res_temp_S2 = Nx * Mx; 
-				dx_new.template block<2, 1>(idx, 0) = res_temp_S2 * dx_new.template block<2, 1>(idx, 0);
-				for(int i = 0; i < n; i++){
-					P_. template block<2, 1>(idx, i) = res_temp_S2 * (P_. template block<2, 1>(idx, i));	
-				}
-				for(int i = 0; i < n; i++){
-					P_. template block<1, 2>(i, idx) = (P_. template block<1, 2>(i, idx)) * res_temp_S2.transpose();
-				}
+			for (const auto &entry : x_.S2_state) {
+				const int idx = entry.first;
+				MTK::vect<2,scalar_type> seg = dx.template segment<2>(idx);
+				Eigen::Matrix<scalar_type,2,3> Nx;
+				Eigen::Matrix<scalar_type,3,2> Mx;
+				x_.S2_Nx_yy(Nx,idx);
+				// MTK generated methods may not be const-qualified.
+				state reference = x_propagated;
+				reference.S2_Mx(Mx,seg,idx);
+				J.template block<2,2>(idx,idx) = Nx*Mx;
 			}
-			//Matrix<scalar_type, n, Eigen::Dynamic> K_;
-			//Matrix<scalar_type, n, 1> K_h;
-			//Matrix<scalar_type, n, n> K_x; 
+			const vectorized_state dx_new = J*dx;
+			cov P_linear = J*P_propagated*J.transpose();
+			P_linear = (scalar_type(0.5)*(P_linear+P_linear.transpose())).eval();
+			if (!P_linear.allFinite()) return reject();
+			Eigen::LLT<cov> prior_llt(P_linear);
+			if (prior_llt.info()!=Eigen::Success) return reject();
+			const cov L = prior_llt.matrixL();
 
-			/*
-			if(n > dof_Measurement)
-			{
-				K_= P_ * h_x_.transpose() * (h_x_ * P_ * h_x_.transpose()/R + Eigen::Matrix<double, Dynamic, Dynamic>::Identity(dof_Measurement, dof_Measurement)).inverse()/R;
-			}
-			else
-			{
-				K_= (h_x_.transpose() * h_x_ + (P_/R).inverse()).inverse()*h_x_.transpose();
-			}
-			*/
+			// H has only 12 nonzero columns: use their sufficient statistics.
+			const Eigen::Matrix<scalar_type,12,12> S =
+			    dyn_share.h_x.transpose()*dyn_share.h_x / scalar_type(R);
+			const Eigen::Matrix<scalar_type,12,1> b =
+			    dyn_share.h_x.transpose()*dyn_share.h / scalar_type(R);
+			const Eigen::Matrix<scalar_type,12,n> U = L.template topRows<12>();
+			cov A = cov::Identity() + U.transpose()*S*U;
+			A = (scalar_type(0.5)*(A+A.transpose())).eval();
+			if (!A.allFinite() || !b.allFinite()) return reject();
+			Eigen::LLT<cov> llt(A);
+			if (llt.info()!=Eigen::Success) return reject();
+			const vectorized_state K_h = L*llt.solve(U.transpose()*b);
+			cov K_x = cov::Zero();
+			K_x.template leftCols<12>() = L*llt.solve(U.transpose()*S);
+			const vectorized_state delta = K_h + (K_x-cov::Identity())*dx_new;
+			if (!delta.allFinite()) return reject();
 
-			if(n > dof_Measurement)
-			{
-			//#ifdef USE_sparse
-				//Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> K_temp = h_x * P_ * h_x.transpose();
-				//spMt R_temp = h_v * R_ * h_v.transpose();
-				//K_temp += R_temp;
-				Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> h_x_cur = Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic>::Zero(dof_Measurement, n);
-				h_x_cur.topLeftCorner(dof_Measurement, 12) = h_x_;
-				/*
-				h_x_cur.col(0) = h_x_.col(0);
-				h_x_cur.col(1) = h_x_.col(1);
-				h_x_cur.col(2) = h_x_.col(2);
-				h_x_cur.col(3) = h_x_.col(3);
-				h_x_cur.col(4) = h_x_.col(4);
-				h_x_cur.col(5) = h_x_.col(5);
-				h_x_cur.col(6) = h_x_.col(6);
-				h_x_cur.col(7) = h_x_.col(7);
-				h_x_cur.col(8) = h_x_.col(8);
-				h_x_cur.col(9) = h_x_.col(9);
-				h_x_cur.col(10) = h_x_.col(10);
-				h_x_cur.col(11) = h_x_.col(11);
-				*/
-				
-				Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> K_ = P_ * h_x_cur.transpose() * (h_x_cur * P_ * h_x_cur.transpose()/R + Eigen::Matrix<double, Dynamic, Dynamic>::Identity(dof_Measurement, dof_Measurement)).inverse()/R;
-				K_h = K_ * dyn_share.h;
-				K_x = K_ * h_x_cur;
-			//#else
-			//	K_= P_ * h_x.transpose() * (h_x * P_ * h_x.transpose() + h_v * R * h_v.transpose()).inverse();
-			//#endif
-			}
-			else
-			{
-			#ifdef USE_sparse
-				//Eigen::Matrix<scalar_type, n, n> b = Eigen::Matrix<scalar_type, n, n>::Identity();
-				//Eigen::SparseQR<Eigen::SparseMatrix<scalar_type>, Eigen::COLAMDOrdering<int>> solver; 
-				spMt A = h_x_.transpose() * h_x_;
-				cov P_temp = (P_/R).inverse();
-				P_temp. template block<12, 12>(0, 0) += A;
-				P_temp = P_temp.inverse();
-				/*
-				Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> h_x_cur = Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic>::Zero(dof_Measurement, n);
-				h_x_cur.col(0) = h_x_.col(0);
-				h_x_cur.col(1) = h_x_.col(1);
-				h_x_cur.col(2) = h_x_.col(2);
-				h_x_cur.col(3) = h_x_.col(3);
-				h_x_cur.col(4) = h_x_.col(4);
-				h_x_cur.col(5) = h_x_.col(5);
-				h_x_cur.col(6) = h_x_.col(6);
-				h_x_cur.col(7) = h_x_.col(7);
-				h_x_cur.col(8) = h_x_.col(8);
-				h_x_cur.col(9) = h_x_.col(9);
-				h_x_cur.col(10) = h_x_.col(10);
-				h_x_cur.col(11) = h_x_.col(11);
-				*/
-				K_ = P_temp. template block<n, 12>(0, 0) * h_x_.transpose();
-				K_x = cov::Zero();
-				K_x. template block<n, 12>(0, 0) = P_inv. template block<n, 12>(0, 0) * HTH;
-				/*
-				solver.compute(R_);
-				Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> R_in_temp = solver.solve(b);
-				spMt R_in =R_in_temp.sparseView();
-				spMt K_temp = h_x.transpose() * R_in * h_x;
-				cov P_temp = P_.inverse();
-				P_temp += K_temp;
-				K_ = P_temp.inverse() * h_x.transpose() * R_in;
-				*/
-			#else
-				cov P_temp = (P_/R).inverse();
-				//Eigen::Matrix<scalar_type, 12, Eigen::Dynamic> h_T = h_x_.transpose();
-				Eigen::Matrix<scalar_type, 12, 12> HTH = h_x_.transpose() * h_x_; 
-				P_temp. template block<12, 12>(0, 0) += HTH;
-				/*
-				Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> h_x_cur = Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic>::Zero(dof_Measurement, n);
-				//std::cout << "line 1767" << std::endl;
-				h_x_cur.col(0) = h_x_.col(0);
-				h_x_cur.col(1) = h_x_.col(1);
-				h_x_cur.col(2) = h_x_.col(2);
-				h_x_cur.col(3) = h_x_.col(3);
-				h_x_cur.col(4) = h_x_.col(4);
-				h_x_cur.col(5) = h_x_.col(5);
-				h_x_cur.col(6) = h_x_.col(6);
-				h_x_cur.col(7) = h_x_.col(7);
-				h_x_cur.col(8) = h_x_.col(8);
-				h_x_cur.col(9) = h_x_.col(9);
-				h_x_cur.col(10) = h_x_.col(10);
-				h_x_cur.col(11) = h_x_.col(11);
-				*/
-				cov P_inv = P_temp.inverse();
-				//std::cout << "line 1781" << std::endl;
-				K_h = P_inv. template block<n, 12>(0, 0) * h_x_.transpose() * dyn_share.h;
-				//std::cout << "line 1780" << std::endl;
-				//cov HTH_cur = cov::Zero();
-				//HTH_cur. template block<12, 12>(0, 0) = HTH;
-				K_x.setZero(); // = cov::Zero();
-				K_x. template block<n, 12>(0, 0) = P_inv. template block<n, 12>(0, 0) * HTH;
-				//K_= (h_x_.transpose() * h_x_ + (P_/R).inverse()).inverse()*h_x_.transpose();
-			#endif 
-			}
-
-			//K_x = K_ * h_x_;
-			Matrix<scalar_type, n, 1> dx_ = K_h + (K_x - Matrix<scalar_type, n, n>::Identity()) * dx_new; 
 			state x_before = x_;
-			x_.boxplus(dx_);
+			x_.boxplus(delta);
+			vectorized_state check;
+			x_.boxminus(check,x_before);
+			if (!check.allFinite()) return reject();
 			dyn_share.converge = true;
-			for(int i = 0; i < n ; i++)
-			{
-				if(std::fabs(dx_[i]) > limit[i])
-				{
-					dyn_share.converge = false;
-					break;
+			for (int k=0;k<n;++k)
+				if (std::abs(delta[k])>limit[k]) { dyn_share.converge=false; break; }
+			if (dyn_share.converge) ++t;
+			if (!t && i==maximum_iter-2) dyn_share.converge=true;
+
+			if (t>1 || i==maximum_iter-1) {
+				// Posterior covariance in the last linearization tangent space.
+				const cov posterior = L*llt.solve(L.transpose());
+				cov reset = cov::Identity();
+				for (const auto &entry : x_.SO3_state) {
+					const int idx = entry.first;
+					MTK::vect<3,scalar_type> seg = delta.template segment<3>(idx);
+					reset.template block<3,3>(idx,idx) = MTK::A_matrix(seg).transpose();
 				}
-			}
-			if(dyn_share.converge) t++;
-			
-			if(!t && i == maximum_iter - 2)
-			{
-				dyn_share.converge = true;
-			}
-
-			if(t > 1 || i == maximum_iter - 1)
-			{
-				L_ = P_;
-				//std::cout << "iteration time" << t << "," << i << std::endl; 
-				Matrix<scalar_type, 3, 3> res_temp_SO3;
-				MTK::vect<3, scalar_type> seg_SO3;
-				for(typename std::vector<std::pair<int, int> >::iterator it = x_.SO3_state.begin(); it != x_.SO3_state.end(); it++) {
-					int idx = (*it).first;
-					for(int i = 0; i < 3; i++){
-						seg_SO3(i) = dx_(i + idx);
-					}
-					res_temp_SO3 = MTK::A_matrix(seg_SO3).transpose();
-					for(int i = 0; i < n; i++){
-						L_. template block<3, 1>(idx, i) = res_temp_SO3 * (P_. template block<3, 1>(idx, i)); 
-					}
-					// if(n > dof_Measurement)
-					// {
-					// 	for(int i = 0; i < dof_Measurement; i++){
-					// 		K_.template block<3, 1>(idx, i) = res_temp_SO3 * (K_. template block<3, 1>(idx, i));
-					// 	}
-					// }
-					// else
-					// {
-						for(int i = 0; i < 12; i++){
-							K_x. template block<3, 1>(idx, i) = res_temp_SO3 * (K_x. template block<3, 1>(idx, i));
-						}
-					//}
-					for(int i = 0; i < n; i++){
-						L_. template block<1, 3>(i, idx) = (L_. template block<1, 3>(i, idx)) * res_temp_SO3.transpose();
-						P_. template block<1, 3>(i, idx) = (P_. template block<1, 3>(i, idx)) * res_temp_SO3.transpose();
-					}
+				for (const auto &entry : x_.S2_state) {
+					const int idx = entry.first;
+					MTK::vect<2,scalar_type> seg = delta.template segment<2>(idx);
+					Eigen::Matrix<scalar_type,2,3> Nx;
+					Eigen::Matrix<scalar_type,3,2> Mx;
+					x_.S2_Nx_yy(Nx,idx);
+					x_before.S2_Mx(Mx,seg,idx);
+					reset.template block<2,2>(idx,idx)=Nx*Mx;
 				}
-
-				Matrix<scalar_type, 2, 2> res_temp_S2;
-				MTK::vect<2, scalar_type> seg_S2;
-				for(typename std::vector<std::pair<int, int> >::iterator it = x_.S2_state.begin(); it != x_.S2_state.end(); it++) {
-					int idx = (*it).first;
-
-					for(int i = 0; i < 2; i++){
-						seg_S2(i) = dx_(i + idx);
-					}
-
-					Eigen::Matrix<scalar_type, 2, 3> Nx;
-					Eigen::Matrix<scalar_type, 3, 2> Mx;
-					x_.S2_Nx_yy(Nx, idx);
-					x_propagated.S2_Mx(Mx, seg_S2, idx);
-					res_temp_S2 = Nx * Mx; 
-					for(int i = 0; i < n; i++){
-						L_. template block<2, 1>(idx, i) = res_temp_S2 * (P_. template block<2, 1>(idx, i)); 
-					}
-					// if(n > dof_Measurement)
-					// {
-					// 	for(int i = 0; i < dof_Measurement; i++){
-					// 		K_. template block<2, 1>(idx, i) = res_temp_S2 * (K_. template block<2, 1>(idx, i));
-					// 	}
-					// }
-					// else
-					// {
-						for(int i = 0; i < 12; i++){
-							K_x. template block<2, 1>(idx, i) = res_temp_S2 * (K_x. template block<2, 1>(idx, i));
-						}
-					//}
-					for(int i = 0; i < n; i++){
-						L_. template block<1, 2>(i, idx) = (L_. template block<1, 2>(i, idx)) * res_temp_S2.transpose();
-						P_. template block<1, 2>(i, idx) = (P_. template block<1, 2>(i, idx)) * res_temp_S2.transpose();
-					}
-				}
-
-				// if(n > dof_Measurement)
-				// {
-				// 	Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic> h_x_cur = Eigen::Matrix<scalar_type, Eigen::Dynamic, Eigen::Dynamic>::Zero(dof_Measurement, n);
-				// 	h_x_cur.topLeftCorner(dof_Measurement, 12) = h_x_;
-				// 	/*
-				// 	h_x_cur.col(0) = h_x_.col(0);
-				// 	h_x_cur.col(1) = h_x_.col(1);
-				// 	h_x_cur.col(2) = h_x_.col(2);
-				// 	h_x_cur.col(3) = h_x_.col(3);
-				// 	h_x_cur.col(4) = h_x_.col(4);
-				// 	h_x_cur.col(5) = h_x_.col(5);
-				// 	h_x_cur.col(6) = h_x_.col(6);
-				// 	h_x_cur.col(7) = h_x_.col(7);
-				// 	h_x_cur.col(8) = h_x_.col(8);
-				// 	h_x_cur.col(9) = h_x_.col(9);
-				// 	h_x_cur.col(10) = h_x_.col(10);
-				// 	h_x_cur.col(11) = h_x_.col(11);
-				// 	*/
-				// 	P_ = L_ - K_*h_x_cur * P_;
-				// }
-				// else
-				//{
-					P_ = L_ - K_x.template block<n, 12>(0, 0) * P_.template block<12, n>(0, 0);
-				//}
-				solve_time += omp_get_wtime() - solve_start;
-				return;
+				P_ = reset*posterior*reset.transpose();
+				P_ = (scalar_type(0.5)*(P_+P_.transpose())).eval();
+				if (!P_.allFinite()) return reject();
+				Eigen::LLT<cov> check_cov(P_);
+				if (check_cov.info()!=Eigen::Success) return reject();
+				solve_time += omp_get_wtime()-solve_start;
+				return true;
 			}
-			solve_time += omp_get_wtime() - solve_start;
+			solve_time += omp_get_wtime()-solve_start;
 		}
+		return reject();
 	}
 
 	void change_x(state &input_state)
