@@ -282,8 +282,10 @@ bool ImuProcess::UndistortPcl(const MeasureGroup &meas,
     const V3D a0(m0.linear_acceleration.x,m0.linear_acceleration.y,m0.linear_acceleration.z);
     const V3D a1(m1.linear_acceleration.x,m1.linear_acceleration.y,m1.linear_acceleration.z);
     input_ikfom in;
-    in.gyro = (1-alpha)*w0+alpha*w1;
-    in.acc = scale*((1-alpha)*a0+alpha*a1);
+    const V3D w_mean = (1-alpha)*w0+alpha*w1;
+    const V3D a_mean = scale*((1-alpha)*a0+alpha*a1);
+    in.gyro = w_mean;
+    in.acc = a_mean;
     double dt = b-a;
     kf_state.predict(dt,Q,in);
     const state_ikfom x = kf_state.get_x();
@@ -297,21 +299,28 @@ bool ImuProcess::UndistortPcl(const MeasureGroup &meas,
   const state_ikfom x_end = kf_state.get_x();
   // Pose interpolation uses the actual integration knots, rather than a
   // second inconsistent extrapolation. Each point is transformed once.
-  size_t k=IMUpose.size()-1;
+  size_t k=IMUpose.size()-1, cached_k=IMUpose.size();
+  Eigen::Quaterniond qh=Eigen::Quaterniond::Identity(), qz=qh;
+  V3D ph=V3D::Zero(), pz=ph;
+  double interval=0.0;
   for (size_t j=pcl_out.size();j>0;--j)
   {
     auto &p = pcl_out.points[j-1];
     const double t = double(p.curvature)*1e-3;
     while(k>1 && t<IMUpose[k-1].offset_time) --k;
     const auto &h=IMUpose[k-1], &z=IMUpose[k];
-    const double interval = z.offset_time-h.offset_time;
-    if (!(interval>0)) return fail();
+    if (cached_k!=k) {
+      interval = z.offset_time-h.offset_time;
+      if (!(interval>0)) return fail();
+      M3D Rh,Rz;
+      Rh << MAT_FROM_ARRAY(h.rot);
+      Rz << MAT_FROM_ARRAY(z.rot);
+      qh=Eigen::Quaterniond(Rh); qz=Eigen::Quaterniond(Rz);
+      ph << VEC_FROM_ARRAY(h.pos); pz << VEC_FROM_ARRAY(z.pos);
+      cached_k=k;
+    }
     const double alpha=std::max(0.0,std::min(1.0,(t-h.offset_time)/interval));
-    M3D Rh,Rz;
-    Rh << MAT_FROM_ARRAY(h.rot);
-    Rz << MAT_FROM_ARRAY(z.rot);
-    const Eigen::Quaterniond q = Eigen::Quaterniond(Rh).slerp(alpha,Eigen::Quaterniond(Rz));
-    const V3D ph(VEC_FROM_ARRAY(h.pos)), pz(VEC_FROM_ARRAY(z.pos));
+    const Eigen::Quaterniond q = qh.slerp(alpha,qz);
     const V3D pt=(1-alpha)*ph+alpha*pz;
     const V3D pl(p.x,p.y,p.z);
     const V3D transformed = x_end.offset_R_L_I.conjugate() *
