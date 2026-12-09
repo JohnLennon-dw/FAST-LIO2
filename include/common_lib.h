@@ -265,7 +265,9 @@ bool esti_plane(Matrix<T, 4, 1> &pca_result, const PointVector &point, const T &
 
 double get_time_sec(const builtin_interfaces::msg::Time &time)
 {
-    return rclcpp::Time(time).seconds();
+    if (time.sec < 0 || time.nanosec >= 1000000000U)
+        return std::numeric_limits<double>::quiet_NaN();
+    return double(time.sec) + double(time.nanosec)*1e-9;
 }
 
 rclcpp::Time get_ros_time(double timestamp)
