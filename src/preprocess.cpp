@@ -2,6 +2,7 @@
 
 #include <pcl/common/common.h>
 #include <cmath>
+#include <algorithm>
 #include <limits>
 
 #define RETURN0 0x00
@@ -198,9 +199,11 @@ void Preprocess::avia_handler(const livox_ros_driver2::msg::CustomMsg::UniquePtr
           pl_full[i].curvature = msg->points[i].offset_time /
                                  float(1000000);  // use curvature as time of each laser points, curvature unit: ms
 
-          if (((abs(pl_full[i].x - pl_full[i - 1].x) > 1e-7)
-              || (abs(pl_full[i].y - pl_full[i - 1].y) > 1e-7)
-              || (abs(pl_full[i].z - pl_full[i - 1].z) > 1e-7))
+          // Compare to the preceding raw measurement, not a skipped/stale slot.
+          if (((abs(pl_full[i].x - msg->points[i - 1].x) > 1e-7)
+              || (abs(pl_full[i].y - msg->points[i - 1].y) > 1e-7)
+              || (abs(pl_full[i].z - msg->points[i - 1].z) > 1e-7)
+              || !std::isfinite(msg->points[i-1].x) || !std::isfinite(msg->points[i-1].y) || !std::isfinite(msg->points[i-1].z))
               && (pl_full[i].x * pl_full[i].x + pl_full[i].y * pl_full[i].y + pl_full[i].z * pl_full[i].z > (blind * blind)))
           {
             pl_surf.push_back(pl_full[i]);
@@ -231,6 +234,7 @@ void Preprocess::oust64_handler(const sensor_msgs::msg::PointCloud2::UniquePtr &
 
     for (uint i = 0; i < plsize; i++)
     {
+      if (!std::isfinite(pl_orig.points[i].x) || !std::isfinite(pl_orig.points[i].y) || !std::isfinite(pl_orig.points[i].z)) continue;
       double range = pl_orig.points[i].x * pl_orig.points[i].x + pl_orig.points[i].y * pl_orig.points[i].y +
                      pl_orig.points[i].z * pl_orig.points[i].z;
       if (range < (blind * blind))
@@ -261,6 +265,7 @@ void Preprocess::oust64_handler(const sensor_msgs::msg::PointCloud2::UniquePtr &
     {
       PointCloudXYZI& pl = pl_buff[j];
       int linesize = pl.size();
+      if (linesize < 2) continue;
       vector<orgtype>& types = typess[j];
       types.clear();
       types.resize(linesize);
@@ -287,6 +292,7 @@ void Preprocess::oust64_handler(const sensor_msgs::msg::PointCloud2::UniquePtr &
       if (i % point_filter_num != 0)
         continue;
 
+      if (!std::isfinite(pl_orig.points[i].x) || !std::isfinite(pl_orig.points[i].y) || !std::isfinite(pl_orig.points[i].z)) continue;
       double range = pl_orig.points[i].x * pl_orig.points[i].x + pl_orig.points[i].y * pl_orig.points[i].y +
                      pl_orig.points[i].z * pl_orig.points[i].z;
 
@@ -367,6 +373,7 @@ void Preprocess::velodyne_handler(const sensor_msgs::msg::PointCloud2::UniquePtr
       added_pt.normal_y = 0;
       added_pt.normal_z = 0;
       int layer = pl_orig.points[i].ring;
+      if (!std::isfinite(pl_orig.points[i].x) || !std::isfinite(pl_orig.points[i].y) || !std::isfinite(pl_orig.points[i].z)) continue;
       if (layer >= N_SCANS)
         continue;
       added_pt.x = pl_orig.points[i].x;
@@ -450,6 +457,7 @@ void Preprocess::velodyne_handler(const sensor_msgs::msg::PointCloud2::UniquePtr
       if (!given_offset_time)
       {
         int layer = pl_orig.points[i].ring;
+        if (layer >= N_SCANS || !std::isfinite(added_pt.x) || !std::isfinite(added_pt.y) || !std::isfinite(added_pt.z)) continue;
         double yaw_angle = atan2(added_pt.y, added_pt.x) * 57.2957;
 
         if (is_first[layer])
@@ -538,6 +546,7 @@ void Preprocess::mid360_handler(const sensor_msgs::msg::PointCloud2::UniquePtr &
     added_pt.curvature = 0.;
 
     int layer = pl_orig.points[i].line;
+    if (layer >= N_SCANS || !std::isfinite(added_pt.x) || !std::isfinite(added_pt.y) || !std::isfinite(added_pt.z)) continue;
     double yaw_angle = atan2(added_pt.y, added_pt.x) * 57.2957;
 
     if (is_first[layer])
@@ -617,10 +626,8 @@ void Preprocess::give_feature(pcl::PointCloud<PointType>& pl, vector<orgtype>& t
   }
   uint head = 0;
 
-  while (types[head].range < blind)
-  {
-    head++;
-  }
+  while (head < types.size() && types[head].range < blind) ++head;
+  if (head >= types.size() || types.size()!=pl.size()) return;
 
   // Surf
   plsize2 = (plsize > group_size) ? (plsize - group_size) : 0;
