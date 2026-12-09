@@ -44,6 +44,8 @@ class ImuProcess
   void set_extrinsic(const MD(4,4) &T);
   void set_gyr_cov(const V3D &scaler);
   void set_acc_cov(const V3D &scaler);
+  // 0 preserves upstream gravity-based normalization; >0 is explicit input-to-SI scale.
+  void set_acceleration_scale(double scale) { acceleration_scale_=scale; }
   void set_gyr_bias_cov(const V3D &b_g);
   void set_acc_bias_cov(const V3D &b_a);
   Eigen::Matrix<double, 12, 12> Q;
@@ -77,6 +79,7 @@ class ImuProcess
   V3D acc_s_last;
   double start_timestamp_;
   double last_lidar_end_time_ = -1.0;
+  double acceleration_scale_ = 0.0;
   int    init_iter_num = 1;
   bool   b_first_frame_ = true;
   bool   imu_need_init_ = true;
@@ -257,7 +260,7 @@ bool ImuProcess::UndistortPcl(const MeasureGroup &meas,
     kf_state.change_x(prior); kf_state.change_P(prior_cov);
     pcl_out.clear(); return false;
   };
-  const double scale = G_m_s2 / mean_acc.norm(); // preserve upstream initialization scale
+  const double scale = acceleration_scale_>0 ? acceleration_scale_ : G_m_s2/mean_acc.norm();
   Q.block<3,3>(0,0).diagonal() = cov_gyr;
   Q.block<3,3>(3,3).diagonal() = cov_acc;
   Q.block<3,3>(6,6).diagonal() = cov_bias_gyr;
