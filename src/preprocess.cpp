@@ -1,6 +1,8 @@
 #include "preprocess.h"
 
 #include <pcl/common/common.h>
+#include <cmath>
+#include <limits>
 
 #define RETURN0 0x00
 #define RETURN0AND1 0x10
@@ -48,6 +50,12 @@ void Preprocess::process(const livox_ros_driver2::msg::CustomMsg::UniquePtr &msg
 {
   avia_handler(msg);
   *pcl_out = pl_surf;
+  auto &points = pcl_out->points;
+  points.erase(std::remove_if(points.begin(),points.end(),[](const PointType &p){
+    return !(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) &&
+             std::isfinite(p.curvature) && p.curvature>=0);
+  }),points.end());
+  pcl_out->width=points.size(); pcl_out->height=1; pcl_out->is_dense=true;
 }
 
 void Preprocess::process(const sensor_msgs::msg::PointCloud2::UniquePtr &msg, PointCloudXYZI::Ptr& pcl_out)
@@ -90,6 +98,12 @@ void Preprocess::process(const sensor_msgs::msg::PointCloud2::UniquePtr &msg, Po
       break;
   }
   *pcl_out = pl_surf;
+  auto &points = pcl_out->points;
+  points.erase(std::remove_if(points.begin(),points.end(),[](const PointType &p){
+    return !(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) &&
+             std::isfinite(p.curvature) && p.curvature>=0);
+  }),points.end());
+  pcl_out->width=points.size(); pcl_out->height=1; pcl_out->is_dense=true;
 }
 
 void Preprocess::avia_handler(const livox_ros_driver2::msg::CustomMsg::UniquePtr &msg)
@@ -98,6 +112,8 @@ void Preprocess::avia_handler(const livox_ros_driver2::msg::CustomMsg::UniquePtr
   pl_corn.clear();
   pl_full.clear();
   double t1 = omp_get_wtime();
+  if (!msg || msg->point_num != msg->points.size() || msg->points.size()>size_t(std::numeric_limits<int>::max()) ||
+      N_SCANS<1 || N_SCANS>128 || point_filter_num<=0) return;
   int plsize = msg->point_num;
   // cout<<"plsie: "<<plsize<<endl;
 
@@ -116,7 +132,8 @@ void Preprocess::avia_handler(const livox_ros_driver2::msg::CustomMsg::UniquePtr
   {
     for (uint i = 1; i < plsize; i++)
     {
-      if ((msg->points[i].line < N_SCANS) &&
+      if (std::isfinite(msg->points[i].x) && std::isfinite(msg->points[i].y) && std::isfinite(msg->points[i].z) &&
+          (msg->points[i].line < N_SCANS) &&
           ((msg->points[i].tag & 0x30) == 0x10 || (msg->points[i].tag & 0x30) == 0x00))
       {
         pl_full[i].x = msg->points[i].x;
@@ -167,7 +184,8 @@ void Preprocess::avia_handler(const livox_ros_driver2::msg::CustomMsg::UniquePtr
   {
     for (uint i = 1; i < plsize; i++)
     {
-      if ((msg->points[i].line < N_SCANS) &&
+      if (std::isfinite(msg->points[i].x) && std::isfinite(msg->points[i].y) && std::isfinite(msg->points[i].z) &&
+          (msg->points[i].line < N_SCANS) &&
           ((msg->points[i].tag & 0x30) == 0x10 || (msg->points[i].tag & 0x30) == 0x00))
       {
         valid_num++;
