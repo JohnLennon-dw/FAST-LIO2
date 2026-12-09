@@ -870,6 +870,7 @@ public:
         this->declare_parameter<int>("sync.imu_qos_depth", 400);
         this->declare_parameter<int>("sync.lidar_qos_depth", 20);
         this->declare_parameter<bool>("sync.best_effort", false);
+        this->declare_parameter<double>("imu.acceleration_scale", 0.0);
         this->declare_parameter<bool>("mapping.extrinsic_est_en", true);
         this->declare_parameter<bool>("pcd_save.pcd_save_en", false);
         this->declare_parameter<int>("pcd_save.interval", -1);
@@ -968,6 +969,11 @@ public:
         p_imu->set_extrinsic(Lidar_T_wrt_IMU, Lidar_R_wrt_IMU);
         p_imu->set_gyr_cov(V3D(gyr_cov, gyr_cov, gyr_cov));
         p_imu->set_acc_cov(V3D(acc_cov, acc_cov, acc_cov));
+        double acceleration_scale=0.0;
+        this->get_parameter("imu.acceleration_scale", acceleration_scale);
+        if (!std::isfinite(acceleration_scale) || acceleration_scale<0)
+            throw std::invalid_argument("imu.acceleration_scale must be zero or positive");
+        p_imu->set_acceleration_scale(acceleration_scale);
         p_imu->set_gyr_bias_cov(V3D(b_gyr_cov, b_gyr_cov, b_gyr_cov));
         p_imu->set_acc_bias_cov(V3D(b_acc_cov, b_acc_cov, b_acc_cov));
 
@@ -1034,8 +1040,10 @@ public:
 private:
     void timer_callback()
     {
+        if (input_fault) return;
         if(sync_packages(Measures))
         {
+            last_synchronized_scan = std::chrono::steady_clock::now();
             if (flg_first_scan)
             {
                 first_lidar_time = Measures.lidar_beg_time;
@@ -1189,6 +1197,11 @@ private:
                 if (fp) dump_lio_state_to_log(fp);
             }
         }
+        else if (!input_fault && std::chrono::steady_clock::now()-last_synchronized_scan > std::chrono::seconds(2))
+        {
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                "Waiting for synchronized LiDAR/IMU; check timestamps, input QoS, and playback rate");
+        }
     }
 
     void map_publish_callback()
@@ -1233,6 +1246,7 @@ private:
     bool flg_EKF_converged, EKF_stop_flg = 0;
     double epsi[23] = {0.001};
 
+    std::chrono::steady_clock::time_point last_synchronized_scan = std::chrono::steady_clock::now();
     FILE *fp = nullptr;
     ofstream fout_pre, fout_out, timing_log;
 };
@@ -1241,8 +1255,7 @@ int main(int argc, char** argv)
 {
     rclcpp::init(argc, argv);
 
-    signal(SIGINT, SigHandle);
-
+    // Use rclcpp's installed signal handling instead of calling shutdown in a raw signal handler.
     rclcpp::spin(std::make_shared<LaserMappingNode>());
 
     if (rclcpp::ok())
