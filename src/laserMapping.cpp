@@ -493,6 +493,10 @@ void map_incremental()
 
 PointCloudXYZI::Ptr pcl_wait_pub(new PointCloudXYZI());
 PointCloudXYZI::Ptr pcl_wait_save(new PointCloudXYZI());
+int map_max_points = 500000, save_max_points = 500000;
+int saved_scan_count = 0, saved_part_count = 0;
+bool save_failed = false;
+double map_last_stamp = 0.0;
 void publish_frame_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull)
 {
     if(scan_pub_en)
@@ -517,37 +521,6 @@ void publish_frame_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Share
         publish_count -= PUBFRAME_PERIOD;
     }
 
-    /**************** save map ****************/
-    /* 1. make sure you have enough memories
-    /* 2. noted that pcd save will influence the real-time performences **/
-    /*
-    if (pcd_save_en)
-    {
-        int size = feats_undistort->points.size();
-        PointCloudXYZI::Ptr laserCloudWorld( \
-                        new PointCloudXYZI(size, 1));
-
-        for (int i = 0; i < size; i++)
-        {
-            RGBpointBodyToWorld(&feats_undistort->points[i], \
-                                &laserCloudWorld->points[i]);
-        }
-        *pcl_wait_save += *laserCloudWorld;
-
-        static int scan_wait_num = 0;
-        scan_wait_num ++;
-        if (pcl_wait_save->size() > 0 && pcd_save_interval > 0  && scan_wait_num >= pcd_save_interval)
-        {
-            pcd_index ++;
-            string all_points_dir(string(string(ROOT_DIR) + "PCD/scans_") + to_string(pcd_index) + string(".pcd"));
-            pcl::PCDWriter pcd_writer;
-            cout << "current scan saved to /PCD/" << all_points_dir << endl;
-            pcd_writer.writeBinary(all_points_dir, *pcl_wait_save);
-            pcl_wait_save->clear();
-            scan_wait_num = 0;
-        }
-    }
-    */
 }
 
 void publish_frame_body(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull_body)
@@ -585,38 +558,85 @@ void publish_effect_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Shar
     pubLaserCloudEffect->publish(laserCloudFullRes3);
 }
 
-void publish_map(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudMap)
+// The visual map is bounded and independent of the live ikd-Tree.
+// Persistent output is a sequence of non-overlapping scan chunks, not a
+// snapshot of the local tree. Each accepted scan is accumulated once.
+bool save_to_pcd()
 {
-    PointCloudXYZI::Ptr laserCloudFullRes(dense_pub_en ? feats_undistort : feats_down_body);
-    int size = laserCloudFullRes->points.size();
-    PointCloudXYZI::Ptr laserCloudWorld( \
-                    new PointCloudXYZI(size, 1));
-
-    for (int i = 0; i < size; i++)
-    {
-        RGBpointBodyToWorld(&laserCloudFullRes->points[i], \
-                            &laserCloudWorld->points[i]);
+    if (save_failed || map_file_path.empty()) return false;
+    if (pcl_wait_save->empty()) return saved_part_count > 0;
+    const std::string file = map_file_path + ".part" +
+        std::to_string(saved_part_count+1) + ".pcd";
+    if (std::ifstream(file).good()) {
+        std::cerr << "Refusing to overwrite existing map chunk: " << file << std::endl;
+        save_failed = true;
+        return false;
     }
-    *pcl_wait_pub += *laserCloudWorld;
-
-    sensor_msgs::msg::PointCloud2 laserCloudmsg;
-    pcl::toROSMsg(*pcl_wait_pub, laserCloudmsg);
-    // laserCloudmsg.header.stamp = ros::Time().fromSec(lidar_end_time);
-    laserCloudmsg.header.stamp = get_ros_time(lidar_end_time);
-    laserCloudmsg.header.frame_id = "camera_init";
-    pubLaserCloudMap->publish(laserCloudmsg);
-
-    // sensor_msgs::msg::PointCloud2 laserCloudMap;
-    // pcl::toROSMsg(*featsFromMap, laserCloudMap);
-    // laserCloudMap.header.stamp = get_ros_time(lidar_end_time);
-    // laserCloudMap.header.frame_id = "camera_init";
-    // pubLaserCloudMap->publish(laserCloudMap);
+    try {
+        pcl::PCDWriter writer;
+        if (writer.writeBinary(file,*pcl_wait_save) != 0) {
+            save_failed = true;
+            std::cerr << "Map chunk write failed: " << file << std::endl;
+            return false;
+        }
+    } catch (const std::exception &e) {
+        save_failed = true;
+        std::cerr << "Map chunk write failed: " << e.what() << std::endl;
+        return false;
+    }
+    ++saved_part_count;
+    pcl_wait_save->clear();
+    saved_scan_count = 0;
+    std::cout << "Saved map chunk: " << file << std::endl;
+    return true;
 }
 
-void save_to_pcd()
+void record_map_scan(bool visualize)
 {
-    pcl::PCDWriter pcd_writer;
-    pcd_writer.writeBinary(map_file_path, *pcl_wait_pub);
+    if (!visualize && (!pcd_save_en || save_failed)) return;
+    const auto &source = dense_pub_en ? *feats_undistort : *feats_down_body;
+    if (source.empty()) return;
+    PointCloudXYZI world(source.size(),1);
+    for (size_t i=0;i<source.size();++i)
+        RGBpointBodyToWorld(&source.points[i],&world.points[i]);
+
+    if (visualize) {
+        auto &dst = pcl_wait_pub->points;
+        const size_t cap = size_t(map_max_points);
+        const size_t n = std::min(cap,world.size());
+        if (dst.size()+n>cap) {
+            const size_t remove = std::min(dst.size(),std::max(dst.size()+n-cap,cap/4));
+            dst.erase(dst.begin(),dst.begin()+remove);
+        }
+        dst.insert(dst.end(),world.points.end()-n,world.points.end());
+        pcl_wait_pub->width=dst.size(); pcl_wait_pub->height=1;
+        map_last_stamp = lidar_end_time;
+    }
+    if (pcd_save_en && !save_failed) {
+        // Chunk size also bounds memory if interval=-1 or a scan is large.
+        size_t cursor=0;
+        while(cursor<world.size()) {
+            auto &dst=pcl_wait_save->points;
+            const size_t n=std::min(size_t(save_max_points)-dst.size(),world.size()-cursor);
+            dst.insert(dst.end(),world.points.begin()+cursor,world.points.begin()+cursor+n);
+            pcl_wait_save->width=dst.size(); pcl_wait_save->height=1;
+            cursor+=n;
+            if (dst.size()==size_t(save_max_points) && !save_to_pcd()) return;
+        }
+        if (pcd_save_interval>0 && ++saved_scan_count>=pcd_save_interval)
+            save_to_pcd();
+    }
+}
+
+void publish_map(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudMap)
+{
+    if (pcl_wait_pub->empty() ||
+        pubLaserCloudMap->get_subscription_count()+pubLaserCloudMap->get_intra_process_subscription_count()==0) return;
+    sensor_msgs::msg::PointCloud2 msg;
+    pcl::toROSMsg(*pcl_wait_pub,msg);
+    msg.header.stamp=get_ros_time(map_last_stamp);
+    msg.header.frame_id="camera_init";
+    pubLaserCloudMap->publish(msg);
 }
 
 template<typename T>
@@ -861,6 +881,8 @@ public:
         this->declare_parameter<bool>("mapping.extrinsic_est_en", true);
         this->declare_parameter<bool>("pcd_save.pcd_save_en", false);
         this->declare_parameter<int>("pcd_save.interval", -1);
+        this->declare_parameter<int>("publish.map_max_points", 500000);
+        this->declare_parameter<int>("pcd_save.max_chunk_points", 500000);
         this->declare_parameter<vector<double>>("mapping.extrinsic_T", vector<double>());
         this->declare_parameter<vector<double>>("mapping.extrinsic_R", vector<double>());
 
@@ -907,6 +929,10 @@ public:
         this->get_parameter_or<bool>("mapping.extrinsic_est_en", extrinsic_est_en, true);
         this->get_parameter_or<bool>("pcd_save.pcd_save_en", pcd_save_en, false);
         this->get_parameter_or<int>("pcd_save.interval", pcd_save_interval, -1);
+        this->get_parameter("publish.map_max_points", map_max_points);
+        this->get_parameter("pcd_save.max_chunk_points", save_max_points);
+        if (map_max_points<1 || save_max_points<1 || (pcd_save_interval!=-1 && pcd_save_interval<1) ||
+            (pcd_save_en && map_file_path.empty())) throw std::invalid_argument("Invalid map output configuration");
         this->get_parameter_or<vector<double>>("mapping.extrinsic_T", extrinT, vector<double>());
         this->get_parameter_or<vector<double>>("mapping.extrinsic_R", extrinR, vector<double>());
 
@@ -1068,6 +1094,7 @@ private:
                         pointBodyToWorld(&(feats_down_body->points[i]), &(feats_down_world->points[i]));
                     }
                     ikdtree.Build(feats_down_world->points);
+                    record_map_scan(map_pub_en);
                 }
                 return;
             }
@@ -1110,7 +1137,12 @@ private:
             /*** iterated state estimation ***/
             double t_update_start = omp_get_wtime();
             double solve_H_time = 0;
-            kf.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
+            if (!kf.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time))
+            {
+                // Keep the propagated state; no rejected LiDAR frame enters the map.
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000, "LiDAR update rejected; skipping map insertion and output");
+                return;
+            }
             state_point = kf.get_x();
             euler_cur = SO3ToEuler(state_point.rot);
             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
@@ -1128,6 +1160,7 @@ private:
             t3 = omp_get_wtime();
             map_incremental();
             t5 = omp_get_wtime();
+            record_map_scan(map_pub_en);
             
             /******* Publish points *******/
             if (path_en)                         publish_path(pubPath_);
@@ -1178,9 +1211,8 @@ private:
         RCLCPP_INFO(this->get_logger(), "Saving map to %s...", map_file_path.c_str());
         if (pcd_save_en)
         {
-            save_to_pcd();
-            res->success = true;
-            res->message = "Map saved.";
+            res->success = save_to_pcd();
+            res->message = res->success ? "Map chunks saved: "+std::to_string(saved_part_count) : "No map data or chunk save failed.";
         }
         else
         {
@@ -1225,17 +1257,7 @@ int main(int argc, char** argv)
 
     if (rclcpp::ok())
         rclcpp::shutdown();
-    /**************** save map ****************/
-    /* 1. make sure you have enough memories
-    /* 2. pcd save will largely influence the real-time performences **/
-    if (pcl_wait_save->size() > 0 && pcd_save_en)
-    {
-        string file_name = string("scans.pcd");
-        string all_points_dir(string(string(ROOT_DIR) + "PCD/") + file_name);
-        pcl::PCDWriter pcd_writer;
-        cout << "current scan saved to /PCD/" << file_name<<endl;
-        pcd_writer.writeBinary(all_points_dir, *pcl_wait_save);
-    }
+    if (pcd_save_en && !pcl_wait_save->empty()) save_to_pcd();
 
     if (runtime_pos_log)
     {
@@ -1256,5 +1278,5 @@ int main(int argc, char** argv)
         fclose(fp2);
     }
 
-    return 0;
+    return (input_fault || save_failed) ? 1 : 0;
 }
