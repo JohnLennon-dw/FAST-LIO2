@@ -118,19 +118,16 @@ void Preprocess::avia_handler(const livox_ros_driver2::msg::CustomMsg::UniquePtr
   int plsize = msg->point_num;
   // cout<<"plsie: "<<plsize<<endl;
 
-  pl_corn.reserve(plsize);
-  pl_surf.reserve(plsize);
-  pl_full.resize(plsize);
-
-  for (int i = 0; i < N_SCANS; i++)
-  {
-    pl_buff[i].clear();
-    pl_buff[i].reserve(plsize);
-  }
   uint valid_num = 0;
-
   if (feature_enabled)
   {
+    pl_corn.reserve(plsize);
+    pl_surf.reserve(plsize);
+    pl_full.resize(plsize);
+    for (int i=0;i<N_SCANS;++i) {
+      pl_buff[i].clear();
+      pl_buff[i].reserve(plsize/N_SCANS+1);
+    }
     for (uint i = 1; i < plsize; i++)
     {
       if (std::isfinite(msg->points[i].x) && std::isfinite(msg->points[i].y) && std::isfinite(msg->points[i].z) &&
@@ -183,33 +180,23 @@ void Preprocess::avia_handler(const livox_ros_driver2::msg::CustomMsg::UniquePtr
   }
   else
   {
-    for (uint i = 1; i < plsize; i++)
+    // Direct scan-to-map mode has no need for a full-cloud copy or per-line buffers.
+    pl_surf.reserve(plsize/point_filter_num+1);
+    for (int i=1;i<plsize;++i)
     {
-      if (std::isfinite(msg->points[i].x) && std::isfinite(msg->points[i].y) && std::isfinite(msg->points[i].z) &&
-          (msg->points[i].line < N_SCANS) &&
-          ((msg->points[i].tag & 0x30) == 0x10 || (msg->points[i].tag & 0x30) == 0x00))
-      {
-        valid_num++;
-        if (valid_num % point_filter_num == 0)
-        {
-          pl_full[i].x = msg->points[i].x;
-          pl_full[i].y = msg->points[i].y;
-          pl_full[i].z = msg->points[i].z;
-          pl_full[i].intensity = msg->points[i].reflectivity;
-          pl_full[i].curvature = msg->points[i].offset_time /
-                                 float(1000000);  // use curvature as time of each laser points, curvature unit: ms
-
-          // Compare to the preceding raw measurement, not a skipped/stale slot.
-          if (((abs(pl_full[i].x - msg->points[i - 1].x) > 1e-7)
-              || (abs(pl_full[i].y - msg->points[i - 1].y) > 1e-7)
-              || (abs(pl_full[i].z - msg->points[i - 1].z) > 1e-7)
-              || !std::isfinite(msg->points[i-1].x) || !std::isfinite(msg->points[i-1].y) || !std::isfinite(msg->points[i-1].z))
-              && (pl_full[i].x * pl_full[i].x + pl_full[i].y * pl_full[i].y + pl_full[i].z * pl_full[i].z > (blind * blind)))
-          {
-            pl_surf.push_back(pl_full[i]);
-          }
-        }
-      }
+      const auto &p=msg->points[i];
+      if (!(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) ||
+          p.line>=N_SCANS || ((p.tag & 0x30)!=0x10 && (p.tag & 0x30)!=0x00)) continue;
+      if (++valid_num % point_filter_num != 0) continue;
+      const auto &prev=msg->points[i-1];
+      const bool distinct=!std::isfinite(prev.x) || !std::isfinite(prev.y) || !std::isfinite(prev.z) ||
+          std::abs(p.x-prev.x)>1e-7 || std::abs(p.y-prev.y)>1e-7 || std::abs(p.z-prev.z)>1e-7;
+      if (!distinct || !(p.x*p.x+p.y*p.y+p.z*p.z>blind*blind)) continue;
+      PointType pt{};
+      pt.x=p.x; pt.y=p.y; pt.z=p.z; pt.intensity=p.reflectivity;
+      pt.normal_x=pt.normal_y=pt.normal_z=0;
+      pt.curvature=p.offset_time/float(1000000); // ns -> ms
+      pl_surf.push_back(pt);
     }
   }
 }
