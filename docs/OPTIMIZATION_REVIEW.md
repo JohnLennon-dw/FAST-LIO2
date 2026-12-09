@@ -1,0 +1,36 @@
+# FAST-LIO2 ROS 2 optimization review
+
+## Provenance
+The imported ROS2 branch is frozen at a4743b095409588842a5b30ddfa27e29d2f99164 from JohnLennonDW/FAST_LIO. The optimized branch is derived from that exact revision. Original algorithm state layout (23 error-state DOF), scan-to-map residuals, correspondence thresholds, IKFoM architecture and ikd-Tree submodule are retained. No loop closure, BA or GIS-specific constraints were introduced. The ikd-Tree gitlink remains e2e3f4e9d3b95a9e66b1ba83dc98d4a05ed8a3c4.
+
+## Changes
+- Valid point-cloud sizes before indexed writes, dynamic selection/residual storage (byte flags rather than vector<bool> for parallel writes), finite-point checks, CustomMsg payload and configuration validation, sparse feature-line guards. Direct Livox mode avoids full and per-line cloud allocations; duplicate comparison uses the actual preceding raw measurement.
+- Paired LiDAR frame records, actual raw CustomMsg duration (offset_time in ns, header stamp assumed to denote the same scan origin), bounded queues, strictly monotonic sensor time, gap detection, configurable input QoS and larger IMU depth, wait diagnostics. Software time offset is applied in seconds and must be set before processing any measurement group. Input faults latch until restart; no partial map/state reset on a timestamp rollback.
+- Preserve a raw IMU sample on either side of the frame boundary. Clip each raw interval to [previous scan end, current scan end] and use the mean of the linearly interpolated endpoints. Use actual nominal integration knots for position interpolation and quaternion SLERP; each point is compensated exactly once. Invalid propagation rolls back the state/covariance and clears the output. Initialization remains upstream's stationary assumption, not a motion initializer. imu.acceleration_scale=0 retains gravity normalization; set 1 for SI m/s^2 or 9.81 for g only after verifying driver units.
+- Correct three integer-division quaternion half-angle expressions in IKFoM propagation and S2_Mx. In the FAST-LIO-specific iterated update, factor P=L L^T and solve A=I+U^T S U, U=L.topRows(12), S=H12^T H12/R, b=H12^T r/R. Compute K_h=L A^-1 U^T b and K_x.leadingCols(12)=L A^-1 U^T S by LLT solves. Posterior P=L A^-1 L^T, then transport to the final tangent space, using the pre-increment state for the S2 reset derivative. Roll back the full measurement update on failure; do not insert a rejected scan. Full H12 is still built, no claim of faster per-point sufficient-statistic assembly.
+- Publish current-frame pose covariance BEFORE publishing; position is first, right-local orientation is transformed to parent frame. Linear twist and its covariance are expressed in child frame. Angular twist is not estimated; its large diagonal variance (1e6) is an explicit unknown-component placeholder, not a calibrated covariance. Consumers requiring a validated angular twist must use another source.
+- Map visualization is a bounded rolling accumulated scan cloud, not the ikd-Tree local map. Append once per accepted scan including map initialization; publishing never mutates it. Independent persistent PCD chunks use map_file_path.partN.pcd, auto-flush by max_chunk_points, optional scan interval and normal shutdown/service flush. Do not reuse a populated prefix; failures are reported. A complete run may consist of multiple chunks; rejected frames are excluded. No loop-corrected map is claimed.
+- Stream opt-in timing logs to logging.directory instead of allocating 12x720000 doubles. Skip expensive scan serialization without subscribers, bound visual path history, and use C++17 / explicit OpenMP and direct dependencies. FAST_LIO_MATCH_THREADS=0 preserves upstream architecture-based worker count (ARM defaults to 1); use positive values for measured ablations, not assumed speedups.
+- New config/mid360_optimized.yaml retains the imported estimator tuning and nominal extrinsic, with visualization map/PCD/body-cloud output disabled. Original mid360.yaml is unchanged; note new map saving semantics apply to either config on optimized. The legacy lidar_type=4 MID-360 PointCloud2 yaw-derived timing is explicitly rejected; solid-state nonrepetitive scanning cannot be timed as a spinning LiDAR. Use lidar_type=1 CustomMsg.
+
+## Numerical validation
+Run from repo root: python3 tests/test_optimized_math.py (numpy and scipy).
+Independent tests executed in the review environment with NumPy 2.3.5 / SciPy 1.17.0:
+- 120 cases including 1, 6, 22, 23, 80, 500 observations; maximum relative gain-product error 1.147e-12 and posterior covariance error 6.821e-13 against information-form reference.
+- 200 SO(3)/S2 finite-difference cases; max absolute errors 1.608e-10 and 2.011e-9.
+- 200 clipped linear IMU integration cases passed.
+- Synthetic constant angular/linear velocity deskew of 1021 points including knots: max error 2.397e-15 m.
+
+These are independent reimplementations of the equations, not direct execution of the modified C++ functions. ROS 2 Humble, Eigen and PCL development dependencies were unavailable in the review environment. No full C++ build, sanitizer run, bag replay, trajectory accuracy measurement or Jetson benchmark has been performed.
+
+## Limitations and remaining tasks
+The initialization stationary assumption must be satisfied in the actual dataset; automatic stationary detection and moving initialization are not implemented. Check IMU units, extrinsic and timestamp convention per dataset. The original discrete process-noise model (dt^2 scaling with per-sample covariance) is retained; correlation across clipped subintervals and a continuous-time noise-density formulation have not been rederived. The full LiDAR residual Jacobian is still materialized; further row-wise information accumulation is a candidate requiring benchmark and tests. Single-thread ROS executor is retained deliberately; an independent producer/consumer architecture requires additional synchronization audit. ikd-Tree internals have not undergone a full concurrency audit. Default maximum scan duration 0.2 s and IMU gap 0.05 s are configurable input guards, not measured optimal values. Use comparable data streams, verify input/rejected counts and inspect timing faults before evaluating accuracy. Performance and accuracy improvements are hypotheses until measured. Other LiDAR formats, especially untimed clouds, require their own validation.
+
+## Build / run (Ubuntu 22.04, ROS 2 Humble)
+Use a separate workspace from the original ROS2 branch (same package name fast_lio). Source /opt/ros/humble/setup.bash and the installed Livox driver workspace, initialize git submodules, then:
+```bash
+colcon build --symlink-install --packages-select fast_lio --cmake-args -DCMAKE_BUILD_TYPE=Release -DFAST_LIO_MATCH_THREADS=0
+source install/setup.bash
+ros2 launch fast_lio mapping.launch.py config_file:=mid360_optimized.yaml rviz:=false
+```
+Check ros2 topic info /livox/lidar -v and /livox/imu -v before replay. Test Debug build and ASan/UBSan in an isolated workspace; run public data at 0.5x or 1x, then compare against frozen ROS2. Test stationary startup, nonfinite points, sparse frames, timestamp rollback, missing IMU, map_save and exit, and per-frame timing. Record complete /Odometry instead of bounded visualization /path.
