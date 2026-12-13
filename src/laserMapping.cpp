@@ -280,6 +280,7 @@ void lasermap_fov_segment()
     kdtree_delete_time = omp_get_wtime() - delete_begin;
 }
 
+#include "mid_replay.hpp"
 void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::UniquePtr msg) 
 {
     mtx_buffer.lock();
@@ -289,7 +290,7 @@ void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::UniquePtr msg)
     if (!is_first_lidar && cur_time < last_timestamp_lidar)
     {
         std::cerr << "lidar loop back, clear buffer" << std::endl;
-        lidar_buffer.clear();
+        throw std::runtime_error("lidar time regression");
     }
     if (is_first_lidar)
     {
@@ -297,9 +298,8 @@ void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::UniquePtr msg)
     }
 
     PointCloudXYZI::Ptr  ptr(new PointCloudXYZI());
-    p_pre->process(msg, ptr);
+    replay::load(*msg,*ptr);
     lidar_buffer.push_back(ptr);
-    time_buffer.push_back(cur_time);
     last_timestamp_lidar = cur_time;
     s_plot11[scan_count] = omp_get_wtime() - preprocess_start_time;
     mtx_buffer.unlock();
@@ -317,7 +317,7 @@ void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::UniquePtr msg)
     if (!is_first_lidar && cur_time < last_timestamp_lidar)
     {
         std::cerr << "lidar loop back, clear buffer" << std::endl;
-        lidar_buffer.clear();
+        throw std::runtime_error("lidar time regression");
     }
     if(is_first_lidar)
     {
@@ -338,9 +338,8 @@ void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::UniquePtr msg)
     }
 
     PointCloudXYZI::Ptr  ptr(new PointCloudXYZI());
-    p_pre->process(msg, ptr);
+    replay::load(*msg,*ptr);
     lidar_buffer.push_back(ptr);
-    time_buffer.push_back(last_timestamp_lidar);
     
     s_plot11[scan_count] = omp_get_wtime() - preprocess_start_time;
     mtx_buffer.unlock();
@@ -368,11 +367,12 @@ void imu_cbk(const sensor_msgs::msg::Imu::UniquePtr msg_in)
     if (timestamp < last_timestamp_imu)
     {
         std::cerr << "lidar loop back, clear buffer" << std::endl;
-        imu_buffer.clear();
+        throw std::runtime_error("IMU time regression");
     }
 
     last_timestamp_imu = timestamp;
 
+    ++replay::imus;
     imu_buffer.push_back(msg);
     mtx_buffer.unlock();
     sig_buffer.notify_all();
@@ -391,22 +391,7 @@ bool sync_packages(MeasureGroup &meas)
     {
         meas.lidar = lidar_buffer.front();
         meas.lidar_beg_time = time_buffer.front();
-        if (meas.lidar->points.size() <= 1) // time too little
-        {
-            lidar_end_time = meas.lidar_beg_time + lidar_mean_scantime;
-            std::cerr << "Too few input point cloud!\n";
-        }
-        else if (meas.lidar->points.back().curvature / double(1000) < 0.5 * lidar_mean_scantime)
-        {
-            lidar_end_time = meas.lidar_beg_time + lidar_mean_scantime;
-        }
-        else
-        {
-            scan_num ++;
-            lidar_end_time = meas.lidar_beg_time + meas.lidar->points.back().curvature / double(1000);
-            lidar_mean_scantime += (meas.lidar->points.back().curvature / double(1000) - lidar_mean_scantime) / scan_num;
-        }
-
+        lidar_end_time=replay::ends.front();
         meas.lidar_end_time = lidar_end_time;
 
         lidar_pushed = true;
@@ -430,6 +415,8 @@ bool sync_packages(MeasureGroup &meas)
 
     lidar_buffer.pop_front();
     time_buffer.pop_front();
+    replay::ends.pop_front();
+    printf("SYNC %.9f %.9f %zu %zu %zu %zu %.9f\n",meas.lidar_beg_time,lidar_end_time,meas.lidar->size(),meas.imu.size(),replay::imus,lidar_buffer.size(),last_timestamp_imu);
     lidar_pushed = false;
     return true;
 }
@@ -905,13 +892,15 @@ public:
 
         /*** debug record ***/
         // FILE *fp;
-        string pos_log_dir = root_dir + "/Log/pos_log.txt";
+        replay::sample.open("registered.bin",ios::binary);
+        if(!replay::sample)throw std::runtime_error("cannot save sample");
+        string pos_log_dir = "pos_log.txt";
         fp = fopen(pos_log_dir.c_str(),"w");
 
         // ofstream fout_pre, fout_out, fout_dbg;
-        fout_pre.open(DEBUG_FILE_DIR("mat_pre.txt"),ios::out);
-        fout_out.open(DEBUG_FILE_DIR("mat_out.txt"),ios::out);
-        fout_dbg.open(DEBUG_FILE_DIR("dbg.txt"),ios::out);
+        fout_pre.open("mat_pre.txt",ios::out);
+        fout_out.open("mat_out.txt",ios::out);
+        fout_dbg.open("dbg.txt",ios::out);
         if (fout_pre && fout_out)
             cout << "~~~~"<<ROOT_DIR<<" file opened" << endl;
         else
@@ -920,13 +909,13 @@ public:
         /*** ROS subscribe initialization ***/
         if (p_pre->lidar_type == AVIA)
         {
-            sub_pcl_livox_ = this->create_subscription<livox_ros_driver2::msg::CustomMsg>(lid_topic, 20, livox_pcl_cbk);
+            sub_pcl_livox_ = this->create_subscription<livox_ros_driver2::msg::CustomMsg>(lid_topic, 40, livox_pcl_cbk);
         }
         else
         {
-            sub_pcl_pc_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, rclcpp::SensorDataQoS(), standard_pcl_cbk);
+            sub_pcl_pc_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, 40, standard_pcl_cbk);
         }
-        sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 10, imu_cbk);
+        sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 400, imu_cbk);
         pubLaserCloudFull_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", 20);
         pubLaserCloudFull_body_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered_body", 20);
         pubLaserCloudEffect_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_effected", 20);
@@ -1049,6 +1038,7 @@ private:
             /*** iterated state estimation ***/
             double t_update_start = omp_get_wtime();
             double solve_H_time = 0;
+            const auto predicted=kf.get_x();
             kf.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
             state_point = kf.get_x();
             euler_cur = SO3ToEuler(state_point.rot);
@@ -1067,6 +1057,15 @@ private:
             t3 = omp_get_wtime();
             map_incremental();
             t5 = omp_get_wtime();
+            printf("STATE %.9f %d %d %.9g %.9g %.9g %.9g %.9g %d %.9g %.9g\n",
+              lidar_end_time,feats_down_size,effct_feat_num,res_mean_last,state_point.vel.norm(),
+              (state_point.pos-predicted.pos).norm(),state_point.bg.norm(),state_point.ba.norm(),
+              int(ikdtree.size()),1000*(t5-t0),kf.get_P().diagonal().minCoeff());
+            for(int i=0;i<feats_down_size;i+=4) {
+              const auto &p=feats_down_world->points[i];
+              const double row[]={lidar_end_time,p.x,p.y,p.z};
+              replay::sample.write(reinterpret_cast<const char*>(row),sizeof(row));
+            }
             
             /******* Publish points *******/
             if (path_en)                         publish_path(pubPath_);
